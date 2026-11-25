@@ -1,0 +1,575 @@
+diff --git a/include/linux/smolvm_guest_gate.h b/include/linux/smolvm_guest_gate.h
+new file mode 100644
+index 0000000..e587d50
+--- /dev/null
++++ b/include/linux/smolvm_guest_gate.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_SMOLVM_GUEST_GATE_H
++#define _LINUX_SMOLVM_GUEST_GATE_H
++
++#include <linux/types.h>
++
++struct task_struct;
++
++#ifdef CONFIG_SMOLVM_GUEST_GATE_POC
++bool smolvm_gate_is_helper(const struct task_struct *task);
++bool smolvm_gate_freezer_exempt(const struct task_struct *task);
++int freeze_processes_timeout(unsigned int timeout_msecs);
++#else
++static inline bool smolvm_gate_is_helper(const struct task_struct *task)
++{
++	return false;
++}
++
++static inline bool smolvm_gate_freezer_exempt(const struct task_struct *task)
++{
++	return false;
++}
++#endif
++
++#endif
+diff --git a/include/uapi/linux/smolvm_guest_gate_poc.h b/include/uapi/linux/smolvm_guest_gate_poc.h
+new file mode 100644
+index 0000000..7508a1c
+--- /dev/null
++++ b/include/uapi/linux/smolvm_guest_gate_poc.h
+@@ -0,0 +1,55 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _UAPI_LINUX_SMOLVM_GUEST_GATE_POC_H
++#define _UAPI_LINUX_SMOLVM_GUEST_GATE_POC_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define SGP_DEVICE "/dev/smolvm-guest-gate-poc"
++#define SGP_HELPER "/sbin/smolvm-guest-gate-poc-helper"
++#define SGP_COUNTERS "/run/smolvm-guest-gate-poc.counters"
++#define SGP_COUNTER_COUNT 3
++
++enum sgp_action {
++	SGP_RELEASE = 1,
++	SGP_ABORT,
++	SGP_KILL_HELPER,
++	SGP_TIMEOUT,
++};
++
++enum sgp_outcome {
++	SGP_RELEASED = 1,
++	SGP_ABORTED,
++	SGP_HELPER_DIED,
++	SGP_EXPIRED,
++	SGP_FREEZER_FAILED,
++	SGP_HELPER_FAILED,
++};
++
++struct sgp_request {
++	__u32 action;
++	__u32 freeze_ms;
++	__u32 hold_ms;
++	__u32 reserved;
++};
++
++struct sgp_report {
++	__u64 before[SGP_COUNTER_COUNT];
++	__u64 after[SGP_COUNTER_COUNT];
++};
++
++struct sgp_result {
++	__u32 outcome;
++	__s32 error;
++	__u64 freeze_ns;
++	__u64 held_ns;
++	struct sgp_report counters;
++};
++
++#define SGP_RUN		_IOW('G', 0x80, struct sgp_request)
++#define SGP_STATUS	_IOR('G', 0x81, struct sgp_result)
++#define SGP_READY	_IOR('G', 0x82, struct sgp_request)
++#define SGP_REPORT	_IOW('G', 0x83, struct sgp_report)
++#define SGP_BLOCK	_IO('G', 0x84)
++
++#endif
+diff --git a/kernel/freezer.c b/kernel/freezer.c
+index ddc11a8..b67decf 100644
+--- a/kernel/freezer.c
++++ b/kernel/freezer.c
+@@ -12,6 +12,7 @@
+ #include <linux/freezer.h>
+ #include <linux/oom.h>
+ #include <linux/kthread.h>
++#include <linux/smolvm_guest_gate.h>
+ 
+ /* total number of freezing conditions in effect */
+ DEFINE_STATIC_KEY_FALSE(freezer_active);
+@@ -47,7 +48,8 @@ bool freezing_slow_path(struct task_struct *p)
+ 	if (pm_nosig_freezing || cgroup_freezing(p))
+ 		return true;
+ 
+-	if (pm_freezing && !(p->flags & PF_KTHREAD))
++	if (pm_freezing && !(p->flags & PF_KTHREAD) &&
++	    !smolvm_gate_freezer_exempt(p))
+ 		return true;
+ 
+ 	return false;
+diff --git a/kernel/power/Kconfig b/kernel/power/Kconfig
+index 54a6236..62473ca 100644
+--- a/kernel/power/Kconfig
++++ b/kernel/power/Kconfig
+@@ -1,4 +1,12 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++config SMOLVM_GUEST_GATE_POC
++	bool "smolvm experimental guest freezer gate"
++	depends on X86_64 && FREEZER && !STATIC_USERMODEHELPER
++	help
++	  Build an isolated-guest test interface for the smolvm freezer
++	  coordinator and its fixed usermode helper. Enable only for a
++	  test Guest. This interface does not fence device or network I/O.
++
+ config SUSPEND
+ 	bool "Suspend to RAM and standby"
+ 	depends on ARCH_SUSPEND_POSSIBLE
+diff --git a/kernel/power/Makefile b/kernel/power/Makefile
+index 874ad83..918a059 100644
+--- a/kernel/power/Makefile
++++ b/kernel/power/Makefile
+@@ -12,6 +12,7 @@ obj-y				+= qos.o
+ obj-$(CONFIG_PM)		+= main.o
+ obj-$(CONFIG_VT_CONSOLE_SLEEP)	+= console.o
+ obj-$(CONFIG_FREEZER)		+= process.o
++obj-$(CONFIG_SMOLVM_GUEST_GATE_POC) += smolvm_guest_gate.o
+ obj-$(CONFIG_SUSPEND)		+= suspend.o
+ obj-$(CONFIG_PM_TEST_SUSPEND)	+= suspend_test.o
+ obj-$(CONFIG_HIBERNATION)	+= hibernate.o snapshot.o swap.o
+diff --git a/kernel/power/process.c b/kernel/power/process.c
+index dc0dfc3..ba5d760 100644
+--- a/kernel/power/process.c
++++ b/kernel/power/process.c
+@@ -14,6 +14,7 @@
+ #include <linux/sched/task.h>
+ #include <linux/syscalls.h>
+ #include <linux/freezer.h>
++#include <linux/smolvm_guest_gate.h>
+ #include <linux/delay.h>
+ #include <linux/workqueue.h>
+ #include <linux/kmod.h>
+@@ -25,7 +26,7 @@
+  */
+ unsigned int __read_mostly freeze_timeout_msecs = 20 * MSEC_PER_SEC;
+ 
+-static int try_to_freeze_tasks(bool user_only)
++static int try_to_freeze_tasks(bool user_only, unsigned int timeout_msecs)
+ {
+ 	const char *what = user_only ? "user space processes" :
+ 					"remaining freezable tasks";
+@@ -42,7 +43,7 @@ static int try_to_freeze_tasks(bool user_only)
+ 
+ 	start = ktime_get_boottime();
+ 
+-	end_time = jiffies + msecs_to_jiffies(freeze_timeout_msecs);
++	end_time = jiffies + msecs_to_jiffies(timeout_msecs);
+ 
+ 	if (!user_only)
+ 		freeze_workqueues_begin();
+@@ -111,14 +112,7 @@ static int try_to_freeze_tasks(bool user_only)
+ 	return todo ? -EBUSY : 0;
+ }
+ 
+-/**
+- * freeze_processes - Signal user space processes to enter the refrigerator.
+- * The current thread will not be frozen.  The same process that calls
+- * freeze_processes must later call thaw_processes.
+- *
+- * On success, returns 0.  On failure, -errno and system is fully thawed.
+- */
+-int freeze_processes(void)
++static int freeze_user_processes(unsigned int timeout_msecs)
+ {
+ 	int error;
+ 
+@@ -134,7 +128,7 @@ int freeze_processes(void)
+ 
+ 	pm_wakeup_clear(0);
+ 	pm_freezing = true;
+-	error = try_to_freeze_tasks(true);
++	error = try_to_freeze_tasks(true, timeout_msecs);
+ 	if (!error)
+ 		__usermodehelper_set_disable_depth(UMH_DISABLED);
+ 
+@@ -146,7 +140,7 @@ int freeze_processes(void)
+ 	 * killable tasks. There is no guarantee oom victims will
+ 	 * ever reach a point they go away we have to wait with a timeout.
+ 	 */
+-	if (!error && !oom_killer_disable(msecs_to_jiffies(freeze_timeout_msecs)))
++	if (!error && !oom_killer_disable(msecs_to_jiffies(timeout_msecs)))
+ 		error = -EBUSY;
+ 
+ 	if (error)
+@@ -154,6 +148,25 @@ int freeze_processes(void)
+ 	return error;
+ }
+ 
++/**
++ * freeze_processes - Signal user space processes to enter the refrigerator.
++ * The current thread will not be frozen.  The same process that calls
++ * freeze_processes must later call thaw_processes.
++ *
++ * On success, returns 0.  On failure, -errno and system is fully thawed.
++ */
++int freeze_processes(void)
++{
++	return freeze_user_processes(freeze_timeout_msecs);
++}
++
++#ifdef CONFIG_SMOLVM_GUEST_GATE_POC
++int freeze_processes_timeout(unsigned int timeout_msecs)
++{
++	return freeze_user_processes(timeout_msecs);
++}
++#endif
++
+ /**
+  * freeze_kernel_threads - Make freezable kernel threads go to the refrigerator.
+  *
+@@ -167,7 +180,7 @@ int freeze_kernel_threads(void)
+ 	int error;
+ 
+ 	pm_nosig_freezing = true;
+-	error = try_to_freeze_tasks(false);
++	error = try_to_freeze_tasks(false, freeze_timeout_msecs);
+ 
+ 	BUG_ON(in_atomic());
+ 
+diff --git a/kernel/power/smolvm_guest_gate.c b/kernel/power/smolvm_guest_gate.c
+new file mode 100644
+index 0000000..ef389bc
+--- /dev/null
++++ b/kernel/power/smolvm_guest_gate.c
+@@ -0,0 +1,305 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * A disposable Guest experiment. The only freezer exception is a task
++ * created by this coordinator and the mm in which it completed READY.
++ */
++#include <linux/capability.h>
++#include <linux/delay.h>
++#include <linux/freezer.h>
++#include <linux/init.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
++#include <linux/kthread.h>
++#include <linux/miscdevice.h>
++#include <linux/mutex.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/task.h>
++#include <linux/smolvm_guest_gate.h>
++#include <linux/suspend.h>
++#include <linux/uaccess.h>
++#include <linux/umh.h>
++#include <linux/wait.h>
++#include <uapi/linux/smolvm_guest_gate_poc.h>
++
++enum gate_phase {
++	GATE_IDLE,
++	GATE_PREPARING,
++	GATE_ARMED,
++};
++
++static DEFINE_MUTEX(gate_lock);
++static DECLARE_WAIT_QUEUE_HEAD(gate_events);
++static struct sgp_request gate_request;
++static struct sgp_report gate_report;
++static struct sgp_result gate_result;
++static struct task_struct *gate_helper;
++static struct mm_struct *gate_helper_mm;
++static enum gate_phase gate_phase;
++static bool gate_reported;
++static unsigned long gate_hold_limit;
++
++bool smolvm_gate_is_helper(const struct task_struct *task)
++{
++	return task == READ_ONCE(gate_helper);
++}
++
++bool smolvm_gate_freezer_exempt(const struct task_struct *task)
++{
++	struct mm_struct *mm = READ_ONCE(gate_helper_mm);
++
++	return mm && smolvm_gate_is_helper(task) && mm == READ_ONCE(task->mm);
++}
++
++static int gate_attach_helper(struct subprocess_info *info, struct cred *cred)
++{
++	get_task_struct(current);
++	WRITE_ONCE(gate_helper, current);
++	return 0;
++}
++
++static bool gate_helper_alive(void)
++{
++	struct task_struct *helper = READ_ONCE(gate_helper);
++
++	return helper && pid_alive(helper) && !(READ_ONCE(helper->flags) & PF_EXITING);
++}
++
++static void gate_hold(struct sgp_result *result)
++{
++	unsigned long limit = jiffies + msecs_to_jiffies(gate_request.hold_ms);
++	u64 armed_at = ktime_get_ns();
++
++	mutex_lock(&gate_lock);
++	gate_hold_limit = limit;
++	WRITE_ONCE(gate_phase, GATE_ARMED);
++	mutex_unlock(&gate_lock);
++	wake_up_all(&gate_events);
++
++	while (!READ_ONCE(gate_reported) && gate_helper_alive() &&
++	       time_before(jiffies, limit)) {
++		wait_event_timeout(gate_events, READ_ONCE(gate_reported),
++				   msecs_to_jiffies(10));
++	}
++
++	mutex_lock(&gate_lock);
++	if (gate_reported) {
++		result->outcome = gate_request.action == SGP_RELEASE ?
++				  SGP_RELEASED : SGP_ABORTED;
++		result->counters = gate_report;
++	} else if (!gate_helper_alive()) {
++		result->outcome = SGP_HELPER_DIED;
++		result->error = -EPIPE;
++	} else {
++		result->outcome = SGP_EXPIRED;
++		result->error = -ETIMEDOUT;
++	}
++	/* Stop accepting reports before opening the freezer. */
++	WRITE_ONCE(gate_phase, GATE_PREPARING);
++	mutex_unlock(&gate_lock);
++	result->held_ns = ktime_get_ns() - armed_at;
++}
++
++static void gate_run(void)
++{
++	static char *argv[] = { SGP_HELPER, NULL };
++	static char *envp[] = { "PATH=/sbin:/bin", NULL };
++	struct sgp_result result = { .outcome = SGP_HELPER_FAILED };
++	struct subprocess_info *info;
++	struct task_struct *helper;
++	unsigned int sleep_flags;
++	u64 freeze_at;
++
++	info = call_usermodehelper_setup(SGP_HELPER, argv, envp, GFP_KERNEL,
++					 gate_attach_helper, NULL, NULL);
++	if (!info) {
++		result.error = -ENOMEM;
++		goto done;
++	}
++
++	result.error = call_usermodehelper_exec(info, UMH_WAIT_EXEC);
++	if (result.error)
++		goto done;
++	if (!wait_event_timeout(gate_events, READ_ONCE(gate_helper_mm),
++				msecs_to_jiffies(1000)) || !gate_helper_alive()) {
++		result.error = -ETIMEDOUT;
++		goto done;
++	}
++
++	sleep_flags = lock_system_sleep();
++	freeze_at = ktime_get_ns();
++	result.error = freeze_processes_timeout(gate_request.freeze_ms);
++	result.freeze_ns = ktime_get_ns() - freeze_at;
++	if (result.error) {
++		/* freeze_processes_timeout() has already thawed on failure. */
++		result.outcome = SGP_FREEZER_FAILED;
++	} else {
++		gate_hold(&result);
++		thaw_processes();
++	}
++	unlock_system_sleep(sleep_flags);
++
++done:
++	/* Keep the exemption through thaw to avoid orphaning a blocked helper. */
++	mutex_lock(&gate_lock);
++	WRITE_ONCE(gate_helper_mm, NULL);
++	helper = xchg(&gate_helper, NULL);
++	if (helper) {
++		send_sig(SIGKILL, helper, 1);
++		put_task_struct(helper);
++	}
++	gate_result = result;
++	WRITE_ONCE(gate_phase, GATE_IDLE);
++	mutex_unlock(&gate_lock);
++	wake_up_all(&gate_events);
++}
++
++static int gate_coordinator(void *data)
++{
++	for (;;) {
++		wait_event(gate_events, kthread_should_stop() ||
++			   READ_ONCE(gate_phase) == GATE_PREPARING);
++		if (kthread_should_stop())
++			return 0;
++		gate_run();
++	}
++}
++
++static int gate_start(void __user *arg)
++{
++	struct sgp_request request;
++
++	if (copy_from_user(&request, arg, sizeof(request)))
++		return -EFAULT;
++
++	if (request.reserved || request.action < SGP_RELEASE ||
++	    request.action > SGP_TIMEOUT || request.freeze_ms < 100 ||
++	    request.freeze_ms > 3000 || request.hold_ms < 100 ||
++	    request.hold_ms > 2000)
++		return -EINVAL;
++
++	scoped_guard(mutex, &gate_lock) {
++		if (gate_phase != GATE_IDLE)
++			return -EBUSY;
++		gate_request = request;
++		WRITE_ONCE(gate_reported, false);
++		WRITE_ONCE(gate_phase, GATE_PREPARING);
++	}
++	wake_up_all(&gate_events);
++	return 0;
++}
++
++static int gate_status(void __user *arg)
++{
++	struct sgp_result result;
++
++	scoped_guard(mutex, &gate_lock) {
++		if (gate_phase != GATE_IDLE)
++			return -EAGAIN;
++		if (!gate_result.outcome)
++			return -ENODATA;
++		result = gate_result;
++	}
++	return copy_to_user(arg, &result, sizeof(result)) ? -EFAULT : 0;
++}
++
++static int gate_ready(void __user *arg)
++{
++	struct sgp_request request;
++	int ret;
++
++	scoped_guard(mutex, &gate_lock) {
++		if (!smolvm_gate_is_helper(current) || !current->mm ||
++		    !thread_group_empty(current))
++			return -EPERM;
++		if (gate_phase != GATE_PREPARING || gate_helper_mm)
++			return -EBUSY;
++		WRITE_ONCE(gate_helper_mm, current->mm);
++	}
++	wake_up_all(&gate_events);
++
++	ret = wait_event_killable(gate_events,
++				  READ_ONCE(gate_phase) != GATE_PREPARING);
++	if (ret)
++		return ret;
++
++	scoped_guard(mutex, &gate_lock) {
++		if (gate_phase != GATE_ARMED || !smolvm_gate_freezer_exempt(current))
++			return -ECANCELED;
++		request = gate_request;
++	}
++	return copy_to_user(arg, &request, sizeof(request)) ? -EFAULT : 0;
++}
++
++static int gate_record(void __user *arg)
++{
++	struct sgp_report report;
++
++	if (copy_from_user(&report, arg, sizeof(report)))
++		return -EFAULT;
++
++	scoped_guard(mutex, &gate_lock) {
++		if (!smolvm_gate_freezer_exempt(current))
++			return -EPERM;
++		if (gate_phase != GATE_ARMED || gate_reported)
++			return -EBUSY;
++		if (time_after_eq(jiffies, gate_hold_limit))
++			return -ETIMEDOUT;
++		if (gate_request.action != SGP_RELEASE && gate_request.action != SGP_ABORT)
++			return -EINVAL;
++		gate_report = report;
++		WRITE_ONCE(gate_reported, true);
++	}
++	wake_up_all(&gate_events);
++	return 0;
++}
++
++static long gate_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
++	switch (cmd) {
++	case SGP_RUN:
++		return gate_start((void __user *)arg);
++	case SGP_STATUS:
++		return gate_status((void __user *)arg);
++	case SGP_READY:
++		return gate_ready((void __user *)arg);
++	case SGP_REPORT:
++		return gate_record((void __user *)arg);
++	case SGP_BLOCK:
++		/* Inject a bounded, real TASK_UNINTERRUPTIBLE blocker for the test. */
++		if (arg < 500 || arg > 3000)
++			return -EINVAL;
++		msleep(arg);
++		return 0;
++	default:
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations gate_fops = {
++	.unlocked_ioctl = gate_ioctl,
++};
++
++static struct miscdevice gate_device = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "smolvm-guest-gate-poc",
++	.fops = &gate_fops,
++	.mode = 0600,
++};
++
++static int __init gate_init(void)
++{
++	struct task_struct *task;
++	int ret;
++
++	task = kthread_run(gate_coordinator, NULL, "smolvm-gate-poc");
++	if (IS_ERR(task))
++		return PTR_ERR(task);
++	ret = misc_register(&gate_device);
++	if (ret)
++		kthread_stop(task);
++	return ret;
++}
++device_initcall(gate_init);
+diff --git a/kernel/ptrace.c b/kernel/ptrace.c
+index 4fc881f..31c0dc4 100644
+--- a/kernel/ptrace.c
++++ b/kernel/ptrace.c
+@@ -19,6 +19,7 @@
+ #include <linux/highmem.h>
+ #include <linux/pagemap.h>
+ #include <linux/ptrace.h>
++#include <linux/smolvm_guest_gate.h>
+ #include <linux/security.h>
+ #include <linux/signal.h>
+ #include <linux/uio.h>
+@@ -308,6 +309,9 @@ static int __ptrace_may_access(struct task_struct *task, unsigned int mode)
+ 	 */
+ 
+ 	/* Don't let security modules deny introspection */
++	if (smolvm_gate_is_helper(task) && task != current)
++		return -EPERM;
++
+ 	if (same_thread_group(task, current))
+ 		return 0;
+ 	rcu_read_lock();
