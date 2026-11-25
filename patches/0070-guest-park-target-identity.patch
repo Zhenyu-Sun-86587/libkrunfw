@@ -1,0 +1,275 @@
+diff --git a/include/linux/smolvm_guest_gate.h b/include/linux/smolvm_guest_gate.h
+index 65dfbef..e627256 100644
+--- a/include/linux/smolvm_guest_gate.h
++++ b/include/linux/smolvm_guest_gate.h
+@@ -10,11 +10,13 @@ struct file;
+ #ifdef CONFIG_SMOLVM_HOST_IDENTITY
+ int smolvm_identity_verify_exec(struct file *file);
+ int smolvm_identity_prepare(const u8 digest[32]);
++int smolvm_identity_apply(const u8 frame[192]);
+ bool smolvm_identity_alive(void);
+ void smolvm_identity_stop(void);
+ #else
+ static inline int smolvm_identity_verify_exec(struct file *file) { return 0; }
+ static inline int smolvm_identity_prepare(const u8 digest[32]) { return -EOPNOTSUPP; }
++static inline int smolvm_identity_apply(const u8 frame[192]) { return -EOPNOTSUPP; }
+ static inline bool smolvm_identity_alive(void) { return false; }
+ static inline void smolvm_identity_stop(void) {}
+ #endif
+diff --git a/kernel/power/smolvm_host_freezer.c b/kernel/power/smolvm_host_freezer.c
+index dd9b30e..21b3730 100644
+--- a/kernel/power/smolvm_host_freezer.c
++++ b/kernel/power/smolvm_host_freezer.c
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* Source VM protocol. Target activation requires a separately gated restore. */
++/* A measured parked task set is inherited by a quarantined target. */
+ #include <linux/freezer.h>
+ #include <linux/kthread.h>
+ #include <linux/module.h>
+@@ -10,8 +10,8 @@
+ #include <linux/virtio_config.h>
+ 
+ #define SMOLVM_GATE_DEVICE 0xff51
+-enum gate_command { PREPARE = 1, RELEASE, ABORT, PREPARE_IDENTITY };
+-enum gate_reply { ARMED = 1, RELEASED, ABORTED, EXPIRED, FAILED_THAWED };
++enum gate_command { PREPARE = 1, RELEASE, ABORT, PREPARE_IDENTITY, PARK, SET_TARGET, ACTIVATE };
++enum gate_reply { ARMED = 1, RELEASED, ABORTED, EXPIRED, FAILED_THAWED, PARKED, IDENTITY_APPLIED, FAILED_HELD };
+ 
+ struct gate_message {
+ 	u32 revision, session, command, freeze_ms, hold_ms, nonce[4];
+@@ -74,10 +74,86 @@ static void wait_update(struct freezer_device *dev, unsigned long timeout)
+ 			   atomic_xchg(&dev->updates, 0), timeout);
+ }
+ 
++static void read_config_bytes(struct virtio_device *vdev, u32 offset, void *dst, size_t bytes)
++{
++	__le32 *words = dst;
++	unsigned int i;
++
++	for (i = 0; i < bytes / sizeof(*words); i++)
++		words[i] = cpu_to_le32(read_word(vdev, offset + 4 * i));
++}
++
++/* Only an explicit decision can leave this stage. The old source timer,
++ * source release, a dead helper or a device removal cannot activate a child.
++ */
++static bool park_users(struct freezer_device *dev, struct gate_message *source,
++		       enum gate_reply *state, int *error)
++{
++	struct gate_message m, target = {};
++	__le32 anchor[4], incoming[4], frame[48];
++	bool rebound = false, ready = false;
++
++	read_config_bytes(dev->vdev, 96, anchor, sizeof(anchor));
++	if (!memchr_inv(anchor, 0, sizeof(anchor)) || read_word(dev->vdev, 0) != source->revision) {
++		*state = FAILED_THAWED;
++		*error = -EINVAL;
++		return true;
++	}
++	reply(dev, source, PARKED, 0);
++	while (!kthread_should_stop()) {
++		if (!read_message(dev->vdev, &m))
++			goto wait;
++		if (!rebound && m.session == source->session &&
++		    !memcmp(m.nonce, source->nonce, sizeof(m.nonce)) &&
++		    (m.command == RELEASE || m.command == ABORT)) {
++			*state = m.command == RELEASE ? RELEASED : ABORTED;
++			*error = 0;
++			return true;
++		}
++		if (!rebound && m.command == SET_TARGET && memcmp(m.nonce, source->nonce, sizeof(m.nonce))) {
++			read_config_bytes(dev->vdev, 96, incoming, sizeof(incoming));
++			read_config_bytes(dev->vdev, 112, frame, sizeof(frame));
++			if (read_word(dev->vdev, 0) != m.revision)
++				goto scrub;
++			/* From this first stable target request, fail closed even
++			 * on a bad anchor; never return to source authorization.
++			 */
++			rebound = true;
++			target = m;
++			*error = -ESTALE;
++			if (!memcmp(anchor, incoming, sizeof(anchor))) {
++				int i;
++				bool nonce_ok = true;
++				for (i = 0; i < ARRAY_SIZE(m.nonce); i++)
++					nonce_ok &= le32_to_cpu(frame[2 + i]) == m.nonce[i];
++				if (nonce_ok)
++					*error = smolvm_identity_apply((const u8 *)frame);
++			}
++			ready = !*error;
++			reply(dev, &m, ready ? IDENTITY_APPLIED : FAILED_HELD, *error);
++scrub:
++			memzero_explicit(frame, sizeof(frame));
++		} else if (rebound && ready && m.command == ACTIVATE &&
++			   m.session == target.session &&
++			   !memcmp(m.nonce, target.nonce, sizeof(m.nonce))) {
++			*source = target;
++			*state = RELEASED;
++			*error = 0;
++			return true;
++		}
++wait:
++		wait_update(dev, msecs_to_jiffies(20));
++	}
++	*state = FAILED_HELD;
++	*error = -ENODEV;
++	return false;
++}
++
+ static void freeze_source(struct freezer_device *dev, struct gate_message *m)
+ {
+ 	struct gate_message next;
+ 	unsigned int sleep_flags;
++	bool may_thaw = true;
+ 	unsigned long deadline;
+ 	enum gate_reply state;
+ 	bool identity = m->command == PREPARE_IDENTITY;
+@@ -116,6 +192,12 @@ static void freeze_source(struct freezer_device *dev, struct gate_message *m)
+ 			error = kthread_should_stop() ? -ENODEV : -EPIPE;
+ 			break;
+ 		}
++		if (identity && read_message(dev->vdev, &next) && next.command == PARK &&
++		    next.session == m->session && !memcmp(next.nonce, m->nonce, sizeof(m->nonce))) {
++			*m = next;
++			may_thaw = park_users(dev, m, &state, &error);
++			break;
++		}
+ 		if (read_message(dev->vdev, &next) &&
+ 		    next.session == m->session &&
+ 		    !memcmp(next.nonce, m->nonce, sizeof(m->nonce)) &&
+@@ -126,7 +208,8 @@ static void freeze_source(struct freezer_device *dev, struct gate_message *m)
+ 		}
+ 		wait_update(dev, msecs_to_jiffies(10));
+ 	}
+-	thaw_processes();
++	if (may_thaw)
++		thaw_processes();
+ out:
+ 	unlock_system_sleep(sleep_flags);
+ 	if (identity)
+diff --git a/kernel/power/smolvm_identity.c b/kernel/power/smolvm_identity.c
+index 3680cc1..ddcd8fd 100644
+--- a/kernel/power/smolvm_identity.c
++++ b/kernel/power/smolvm_identity.c
+@@ -8,6 +8,8 @@
+ #include <linux/miscdevice.h>
+ #include <linux/mm.h>
+ #include <linux/mutex.h>
++#include <linux/random.h>
++#include <linux/unaligned.h>
+ #include <linux/sched/mm.h>
+ #include <linux/sched/signal.h>
+ #include <linux/smolvm_guest_gate.h>
+@@ -25,6 +27,10 @@ static struct mm_struct *id_mm;
+ static u8 id_digest[SHA256_DIGEST_SIZE];
+ static bool id_active, id_launching, id_verified;
+ static int id_error;
++enum frame_phase { IDLE, OFFERED, DELIVERED, DONE };
++static enum frame_phase id_phase;
++static u8 id_frame[192];
++static int frame_result;
+ 
+ bool smolvm_gate_is_helper(const struct task_struct *task)
+ {
+@@ -138,6 +144,8 @@ void smolvm_identity_stop(void)
+ 
+ 	mutex_lock(&id_lock);
+ 	id_active = false;
++	id_phase = IDLE;
++	memzero_explicit(id_frame, sizeof(id_frame));
+ 	mm = xchg(&id_mm, NULL);
+ 	if (id_task)
+ 		send_sig(SIGKILL, id_task, 1);
+@@ -176,6 +184,41 @@ int smolvm_identity_prepare(const u8 digest[32])
+ 	return ret;
+ }
+ 
++/* The coordinator calls this only on a parked target. A timeout cannot
++ * release either the userspace freezer or the packet gate.
++ */
++int smolvm_identity_apply(const u8 frame[192])
++{
++	int ret;
++
++	if (memcmp(frame, "SGI1\1\0\0\0", 8) ||
++	    !memchr_inv(frame + 8, 0, 16) || !get_unaligned_le64(frame + 24) ||
++	    !memchr_inv(frame + 32, 0, 32) || !memchr_inv(frame + 64, 0, 32))
++		return -EINVAL;
++	mutex_lock(&id_lock);
++	if (!id_active || !id_mm || id_phase != IDLE) {
++		mutex_unlock(&id_lock);
++		return -EBUSY;
++	}
++	memcpy(id_frame, frame, sizeof(id_frame));
++#if IS_ENABLED(CONFIG_VMGENID)
++	add_vmfork_randomness(frame + 64, 32);
++#else
++	mutex_unlock(&id_lock);
++	return -EOPNOTSUPP;
++#endif
++	WRITE_ONCE(id_phase, OFFERED);
++	mutex_unlock(&id_lock);
++	wake_up_all(&id_events);
++	wait_event_timeout(id_events, READ_ONCE(id_phase) == DONE || !READ_ONCE(id_active),
++			   msecs_to_jiffies(3000));
++	mutex_lock(&id_lock);
++	ret = id_phase == DONE ? frame_result : -ETIMEDOUT;
++	memzero_explicit(id_frame, sizeof(id_frame));
++	mutex_unlock(&id_lock);
++	return ret;
++}
++
+ static int identity_open(struct inode *inode, struct file *file)
+ {
+ 	return smolvm_gate_is_helper(current) ? nonseekable_open(inode, file) : -EPERM;
+@@ -200,6 +243,18 @@ static ssize_t identity_write(struct file *file, const char __user *src,
+ 		mmgrab(current->mm);
+ 		WRITE_ONCE(id_mm, current->mm);
+ 		ret = count;
++	} else if (id_active && id_phase == DELIVERED && smolvm_gate_freezer_exempt(current) &&
++		   !memcmp(ack, "SGA1", 4) && !memchr_inv(ack + 5, 0, 3) &&
++		   !memcmp(ack + 8, id_frame + 8, 56) && !memchr_inv(ack + 72, 0, 8)) {
++		u32 fields = get_unaligned_le32(ack + 64);
++		s32 error = get_unaligned_le32(ack + 68);
++
++		if ((ack[4] == 2 && fields == 7 && !error) ||
++		    (ack[4] == 3 && !(fields & ~7U) && error < 0)) {
++			frame_result = error;
++			WRITE_ONCE(id_phase, DONE);
++			ret = count;
++		}
+ 	}
+ 	mutex_unlock(&id_lock);
+ 	wake_up_all(&id_events);
+@@ -208,11 +263,27 @@ static ssize_t identity_write(struct file *file, const char __user *src,
+ 
+ static ssize_t identity_read(struct file *file, char __user *dst, size_t count, loff_t *offset)
+ {
++	u8 frame[sizeof(id_frame)];
++	int ret;
++
+ 	if (!smolvm_gate_freezer_exempt(current))
+ 		return -EPERM;
+-	/* A source-only session never receives target identity or writer access. */
+-	wait_event_killable(id_events, !READ_ONCE(id_active) || !smolvm_gate_freezer_exempt(current));
+-	return -ECANCELED;
++	if (count != sizeof(frame))
++		return -EINVAL;
++	ret = wait_event_killable(id_events, READ_ONCE(id_phase) == OFFERED || !READ_ONCE(id_active));
++	if (ret)
++		return ret;
++	mutex_lock(&id_lock);
++	if (id_phase != OFFERED || !id_active || !smolvm_gate_freezer_exempt(current)) {
++		mutex_unlock(&id_lock);
++		return -ECANCELED;
++	}
++	memcpy(frame, id_frame, sizeof(frame));
++	WRITE_ONCE(id_phase, DELIVERED);
++	mutex_unlock(&id_lock);
++	ret = copy_to_user(dst, frame, sizeof(frame)) ? -EFAULT : sizeof(frame);
++	memzero_explicit(frame, sizeof(frame));
++	return ret;
+ }
+ 
+ static const struct file_operations identity_fops = {
