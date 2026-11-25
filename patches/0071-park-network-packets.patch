@@ -1,0 +1,213 @@
+diff --git a/include/linux/smolvm_guest_gate.h b/include/linux/smolvm_guest_gate.h
+index e627256..25d7f45 100644
+--- a/include/linux/smolvm_guest_gate.h
++++ b/include/linux/smolvm_guest_gate.h
+@@ -5,6 +5,21 @@
+ #include <linux/types.h>
+ #include <linux/errno.h>
+ 
++#ifdef CONFIG_SMOLVM_PACKET_GATE
++#include <linux/jump_label.h>
++DECLARE_STATIC_KEY_FALSE(smolvm_packet_gate);
++static inline bool smolvm_packets_closed(void)
++{
++	return static_branch_unlikely(&smolvm_packet_gate);
++}
++int smolvm_close_packets(void);
++void smolvm_open_packets(void);
++#else
++static inline bool smolvm_packets_closed(void) { return false; }
++static inline int smolvm_close_packets(void) { return -EOPNOTSUPP; }
++static inline void smolvm_open_packets(void) {}
++#endif
++
+ struct task_struct;
+ struct file;
+ #ifdef CONFIG_SMOLVM_HOST_IDENTITY
+diff --git a/kernel/power/Kconfig b/kernel/power/Kconfig
+index b712b59..8195716 100644
+--- a/kernel/power/Kconfig
++++ b/kernel/power/Kconfig
+@@ -7,6 +7,14 @@ config SMOLVM_HOST_IDENTITY
+ 	  Prefault and register one measured static helper before a managed
+ 	  source freeze. Its executable digest is supplied by the VMM.
+ 
++config SMOLVM_PACKET_GATE
++	bool "smolvm parked Guest network packet gate"
++	depends on SMOLVM_HOST_IDENTITY && NET && NET_SCHED && !XDP_SOCKETS && !NETPOLL
++	help
++	  Quarantine ordinary skb delivery and transmission across all Guest
++	  network namespaces during a measured identity transition. Refuse an
++	  active XDP program before admitting a parked network capture.
++
+ config SMOLVM_HOST_FREEZER
+ 	bool "smolvm host-controlled Guest userspace freezer"
+ 	depends on X86_64 && VIRTIO_MMIO=y && FREEZER && !SMOLVM_GUEST_GATE_POC
+diff --git a/kernel/power/smolvm_host_freezer.c b/kernel/power/smolvm_host_freezer.c
+index 21b3730..a3efaa7 100644
+--- a/kernel/power/smolvm_host_freezer.c
++++ b/kernel/power/smolvm_host_freezer.c
+@@ -10,8 +10,8 @@
+ #include <linux/virtio_config.h>
+ 
+ #define SMOLVM_GATE_DEVICE 0xff51
+-enum gate_command { PREPARE = 1, RELEASE, ABORT, PREPARE_IDENTITY, PARK, SET_TARGET, ACTIVATE };
+-enum gate_reply { ARMED = 1, RELEASED, ABORTED, EXPIRED, FAILED_THAWED, PARKED, IDENTITY_APPLIED, FAILED_HELD };
++enum gate_command { PREPARE = 1, RELEASE, ABORT, PREPARE_IDENTITY, PARK, SET_TARGET, ACTIVATE, PARK_NETWORK };
++enum gate_reply { ARMED = 1, RELEASED, ABORTED, EXPIRED, FAILED_THAWED, PARKED, IDENTITY_APPLIED, FAILED_HELD, NETWORK_PARKED };
+ 
+ struct gate_message {
+ 	u32 revision, session, command, freeze_ms, hold_ms, nonce[4];
+@@ -99,7 +99,7 @@ static bool park_users(struct freezer_device *dev, struct gate_message *source,
+ 		*error = -EINVAL;
+ 		return true;
+ 	}
+-	reply(dev, source, PARKED, 0);
++	reply(dev, source, source->command == PARK_NETWORK ? NETWORK_PARKED : PARKED, 0);
+ 	while (!kthread_should_stop()) {
+ 		if (!read_message(dev->vdev, &m))
+ 			goto wait;
+@@ -153,7 +153,7 @@ static void freeze_source(struct freezer_device *dev, struct gate_message *m)
+ {
+ 	struct gate_message next;
+ 	unsigned int sleep_flags;
+-	bool may_thaw = true;
++	bool may_thaw = true, network_parked = false;
+ 	unsigned long deadline;
+ 	enum gate_reply state;
+ 	bool identity = m->command == PREPARE_IDENTITY;
+@@ -192,9 +192,17 @@ static void freeze_source(struct freezer_device *dev, struct gate_message *m)
+ 			error = kthread_should_stop() ? -ENODEV : -EPIPE;
+ 			break;
+ 		}
+-		if (identity && read_message(dev->vdev, &next) && next.command == PARK &&
++		if (identity && read_message(dev->vdev, &next) && (next.command == PARK || next.command == PARK_NETWORK) &&
+ 		    next.session == m->session && !memcmp(next.nonce, m->nonce, sizeof(m->nonce))) {
+ 			*m = next;
++			if (m->command == PARK_NETWORK) {
++				error = smolvm_close_packets();
++				if (error) {
++					state = FAILED_THAWED;
++					break;
++				}
++				network_parked = true;
++			}
+ 			may_thaw = park_users(dev, m, &state, &error);
+ 			break;
+ 		}
+@@ -208,8 +216,11 @@ static void freeze_source(struct freezer_device *dev, struct gate_message *m)
+ 		}
+ 		wait_update(dev, msecs_to_jiffies(10));
+ 	}
+-	if (may_thaw)
++	if (may_thaw) {
++		if (network_parked)
++			smolvm_open_packets();
+ 		thaw_processes();
++	}
+ out:
+ 	unlock_system_sleep(sleep_flags);
+ 	if (identity)
+diff --git a/net/core/dev.c b/net/core/dev.c
+index 0bfd5e9..0f94e8f 100644
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -68,6 +68,7 @@
+  *				        - netif_rx() feedback
+  */
+ 
++#include <linux/smolvm_guest_gate.h>
+ #include <linux/uaccess.h>
+ #include <linux/bitmap.h>
+ #include <linux/capability.h>
+@@ -3884,12 +3885,58 @@ netdev_features_t netif_skb_features(struct sk_buff *skb)
+ }
+ EXPORT_SYMBOL(netif_skb_features);
+ 
++#ifdef CONFIG_SMOLVM_PACKET_GATE
++DEFINE_STATIC_KEY_FALSE(smolvm_packet_gate);
++
++int smolvm_close_packets(void)
++{
++	struct net_device *dev;
++	struct net *net;
++	int ret = 0;
++
++	/* The caller already froze ordinary userspace. Keep every network
++	 * namespace and its device list stable while verifying the profile.
++	 */
++	down_read(&net_rwsem);
++	rtnl_lock();
++	for_each_net(net) {
++		for_each_netdev(net, dev) {
++			if (dev_xdp_prog_count(dev)) {
++				ret = -EOPNOTSUPP;
++				goto unlock;
++			}
++		}
++	}
++	static_branch_enable(&smolvm_packet_gate);
++	synchronize_net();
++	for_each_net(net) {
++		for_each_netdev(net, dev)
++			qdisc_reset_all_tx_gt(dev, 0);
++	}
++unlock:
++	rtnl_unlock();
++	up_read(&net_rwsem);
++	return ret;
++}
++
++void smolvm_open_packets(void)
++{
++	static_branch_disable(&smolvm_packet_gate);
++}
++#endif
++
+ static int xmit_one(struct sk_buff *skb, struct net_device *dev,
+ 		    struct netdev_queue *txq, bool more)
+ {
+ 	unsigned int len;
+ 	int rc;
+ 
++	if (smolvm_packets_closed()) {
++		dev_core_stats_tx_dropped_inc(dev);
++		kfree_skb(skb);
++		return NETDEV_TX_OK;
++	}
++
+ 	if (dev_nit_active_rcu(dev))
+ 		dev_queue_xmit_nit(skb, dev);
+ 
+@@ -4744,6 +4791,12 @@ int __dev_queue_xmit(struct sk_buff *skb, struct net_device *sb_dev)
+ 	bool again = false;
+ 	struct Qdisc *q;
+ 
++	if (smolvm_packets_closed()) {
++		dev_core_stats_tx_dropped_inc(dev);
++		kfree_skb(skb);
++		return NET_XMIT_DROP;
++	}
++
+ 	skb_reset_mac_header(skb);
+ 	skb_assert_len(skb);
+ 
+@@ -4888,6 +4941,9 @@ int __dev_direct_xmit(struct sk_buff *skb, u16 queue_id)
+ 	int ret = NETDEV_TX_BUSY;
+ 	bool again = false;
+ 
++	if (smolvm_packets_closed())
++		goto drop;
++
+ 	if (unlikely(!netif_running(dev) ||
+ 		     !netif_carrier_ok(dev)))
+ 		goto drop;
+@@ -5972,6 +6028,8 @@ static int __netif_receive_skb_core(struct sk_buff **pskb, bool pfmemalloc,
+ 	pt_prev = NULL;
+ 
+ another_round:
++	if (smolvm_packets_closed())
++		goto drop;
+ 	skb->skb_iif = skb->dev->ifindex;
+ 
+ 	__this_cpu_inc(softnet_data.processed);

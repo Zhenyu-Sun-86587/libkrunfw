@@ -1,0 +1,168 @@
+diff --git a/include/linux/smolvm_guest_gate.h b/include/linux/smolvm_guest_gate.h
+index 25d7f45..1cf4d1f 100644
+--- a/include/linux/smolvm_guest_gate.h
++++ b/include/linux/smolvm_guest_gate.h
+@@ -25,13 +25,13 @@ struct file;
+ #ifdef CONFIG_SMOLVM_HOST_IDENTITY
+ int smolvm_identity_verify_exec(struct file *file);
+ int smolvm_identity_prepare(const u8 digest[32]);
+-int smolvm_identity_apply(const u8 frame[192]);
++int smolvm_identity_apply(const u8 *frame, bool network);
+ bool smolvm_identity_alive(void);
+ void smolvm_identity_stop(void);
+ #else
+ static inline int smolvm_identity_verify_exec(struct file *file) { return 0; }
+ static inline int smolvm_identity_prepare(const u8 digest[32]) { return -EOPNOTSUPP; }
+-static inline int smolvm_identity_apply(const u8 frame[192]) { return -EOPNOTSUPP; }
++static inline int smolvm_identity_apply(const u8 *frame, bool network) { return -EOPNOTSUPP; }
+ static inline bool smolvm_identity_alive(void) { return false; }
+ static inline void smolvm_identity_stop(void) {}
+ #endif
+diff --git a/kernel/power/smolvm_host_freezer.c b/kernel/power/smolvm_host_freezer.c
+index a3efaa7..8794de6 100644
+--- a/kernel/power/smolvm_host_freezer.c
++++ b/kernel/power/smolvm_host_freezer.c
+@@ -10,7 +10,7 @@
+ #include <linux/virtio_config.h>
+ 
+ #define SMOLVM_GATE_DEVICE 0xff51
+-enum gate_command { PREPARE = 1, RELEASE, ABORT, PREPARE_IDENTITY, PARK, SET_TARGET, ACTIVATE, PARK_NETWORK };
++enum gate_command { PREPARE = 1, RELEASE, ABORT, PREPARE_IDENTITY, PARK, SET_TARGET, ACTIVATE, PARK_NETWORK, SET_TARGET_NETWORK };
+ enum gate_reply { ARMED = 1, RELEASED, ABORTED, EXPIRED, FAILED_THAWED, PARKED, IDENTITY_APPLIED, FAILED_HELD, NETWORK_PARKED };
+ 
+ struct gate_message {
+@@ -90,7 +90,7 @@ static bool park_users(struct freezer_device *dev, struct gate_message *source,
+ 		       enum gate_reply *state, int *error)
+ {
+ 	struct gate_message m, target = {};
+-	__le32 anchor[4], incoming[4], frame[48];
++	__le32 anchor[4], incoming[4], frame[64];
+ 	bool rebound = false, ready = false;
+ 
+ 	read_config_bytes(dev->vdev, 96, anchor, sizeof(anchor));
+@@ -110,9 +110,11 @@ static bool park_users(struct freezer_device *dev, struct gate_message *source,
+ 			*error = 0;
+ 			return true;
+ 		}
+-		if (!rebound && m.command == SET_TARGET && memcmp(m.nonce, source->nonce, sizeof(m.nonce))) {
++		if (!rebound && (m.command == SET_TARGET || m.command == SET_TARGET_NETWORK) &&
++		    memcmp(m.nonce, source->nonce, sizeof(m.nonce))) {
++			bool network = m.command == SET_TARGET_NETWORK;
+ 			read_config_bytes(dev->vdev, 96, incoming, sizeof(incoming));
+-			read_config_bytes(dev->vdev, 112, frame, sizeof(frame));
++			read_config_bytes(dev->vdev, 112, frame, network ? 256 : 192);
+ 			if (read_word(dev->vdev, 0) != m.revision)
+ 				goto scrub;
+ 			/* From this first stable target request, fail closed even
+@@ -121,13 +123,13 @@ static bool park_users(struct freezer_device *dev, struct gate_message *source,
+ 			rebound = true;
+ 			target = m;
+ 			*error = -ESTALE;
+-			if (!memcmp(anchor, incoming, sizeof(anchor))) {
++			if (!memcmp(anchor, incoming, sizeof(anchor)) && network == (source->command == PARK_NETWORK)) {
+ 				int i;
+ 				bool nonce_ok = true;
+ 				for (i = 0; i < ARRAY_SIZE(m.nonce); i++)
+ 					nonce_ok &= le32_to_cpu(frame[2 + i]) == m.nonce[i];
+ 				if (nonce_ok)
+-					*error = smolvm_identity_apply((const u8 *)frame);
++					*error = smolvm_identity_apply((const u8 *)frame, network);
+ 			}
+ 			ready = !*error;
+ 			reply(dev, &m, ready ? IDENTITY_APPLIED : FAILED_HELD, *error);
+diff --git a/kernel/power/smolvm_identity.c b/kernel/power/smolvm_identity.c
+index ddcd8fd..fc480fe 100644
+--- a/kernel/power/smolvm_identity.c
++++ b/kernel/power/smolvm_identity.c
+@@ -27,9 +27,10 @@ static struct mm_struct *id_mm;
+ static u8 id_digest[SHA256_DIGEST_SIZE];
+ static bool id_active, id_launching, id_verified;
+ static int id_error;
+-enum frame_phase { IDLE, OFFERED, DELIVERED, DONE };
++enum frame_phase { IDLE, OFFERED, BASE_READ, DELIVERED, DONE };
+ static enum frame_phase id_phase;
+-static u8 id_frame[192];
++static u8 id_frame[256];
++static bool id_network;
+ static int frame_result;
+ 
+ bool smolvm_gate_is_helper(const struct task_struct *task)
+@@ -187,11 +188,11 @@ int smolvm_identity_prepare(const u8 digest[32])
+ /* The coordinator calls this only on a parked target. A timeout cannot
+  * release either the userspace freezer or the packet gate.
+  */
+-int smolvm_identity_apply(const u8 frame[192])
++int smolvm_identity_apply(const u8 *frame, bool network)
+ {
+ 	int ret;
+ 
+-	if (memcmp(frame, "SGI1\1\0\0\0", 8) ||
++	if (memcmp(frame, network ? "SGI2\2\0\0\0" : "SGI1\1\0\0\0", 8) ||
+ 	    !memchr_inv(frame + 8, 0, 16) || !get_unaligned_le64(frame + 24) ||
+ 	    !memchr_inv(frame + 32, 0, 32) || !memchr_inv(frame + 64, 0, 32))
+ 		return -EINVAL;
+@@ -200,7 +201,8 @@ int smolvm_identity_apply(const u8 frame[192])
+ 		mutex_unlock(&id_lock);
+ 		return -EBUSY;
+ 	}
+-	memcpy(id_frame, frame, sizeof(id_frame));
++	id_network = network;
++	memcpy(id_frame, frame, network ? 256 : 192);
+ #if IS_ENABLED(CONFIG_VMGENID)
+ 	add_vmfork_randomness(frame + 64, 32);
+ #else
+@@ -249,8 +251,10 @@ static ssize_t identity_write(struct file *file, const char __user *src,
+ 		u32 fields = get_unaligned_le32(ack + 64);
+ 		s32 error = get_unaligned_le32(ack + 68);
+ 
+-		if ((ack[4] == 2 && fields == 7 && !error) ||
+-		    (ack[4] == 3 && !(fields & ~7U) && error < 0)) {
++		u32 required = id_network ? 63U : 7U;
++
++		if ((ack[4] == 2 && fields == required && !error) ||
++		    (ack[4] == 3 && !(fields & ~required) && error < 0)) {
+ 			frame_result = error;
+ 			WRITE_ONCE(id_phase, DONE);
+ 			ret = count;
+@@ -263,26 +267,31 @@ static ssize_t identity_write(struct file *file, const char __user *src,
+ 
+ static ssize_t identity_read(struct file *file, char __user *dst, size_t count, loff_t *offset)
+ {
+-	u8 frame[sizeof(id_frame)];
++	u8 part[192];
+ 	int ret;
++	bool extension = count == 64;
+ 
+ 	if (!smolvm_gate_freezer_exempt(current))
+ 		return -EPERM;
+-	if (count != sizeof(frame))
++	if (count != sizeof(part) && !extension)
+ 		return -EINVAL;
+-	ret = wait_event_killable(id_events, READ_ONCE(id_phase) == OFFERED || !READ_ONCE(id_active));
+-	if (ret)
+-		return ret;
++	if (!extension) {
++		ret = wait_event_killable(id_events, READ_ONCE(id_phase) == OFFERED ||
++					 !READ_ONCE(id_active));
++		if (ret)
++			return ret;
++	}
+ 	mutex_lock(&id_lock);
+-	if (id_phase != OFFERED || !id_active || !smolvm_gate_freezer_exempt(current)) {
++	if (!id_active || !smolvm_gate_freezer_exempt(current) ||
++	    (extension ? (!id_network || id_phase != BASE_READ) : id_phase != OFFERED)) {
+ 		mutex_unlock(&id_lock);
+ 		return -ECANCELED;
+ 	}
+-	memcpy(frame, id_frame, sizeof(frame));
+-	WRITE_ONCE(id_phase, DELIVERED);
++	memcpy(part, id_frame + (extension ? 192 : 0), count);
++	WRITE_ONCE(id_phase, id_network && !extension ? BASE_READ : DELIVERED);
+ 	mutex_unlock(&id_lock);
+-	ret = copy_to_user(dst, frame, sizeof(frame)) ? -EFAULT : sizeof(frame);
+-	memzero_explicit(frame, sizeof(frame));
++	ret = copy_to_user(dst, part, count) ? -EFAULT : count;
++	memzero_explicit(part, sizeof(part));
+ 	return ret;
+ }
+ 
