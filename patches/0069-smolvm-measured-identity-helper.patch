@@ -1,0 +1,391 @@
+diff --git a/fs/exec.c b/fs/exec.c
+index 4aa6905..84ae3e7 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -46,6 +46,7 @@
+ #include <linux/key.h>
+ #include <linux/personality.h>
+ #include <linux/binfmts.h>
++#include <linux/smolvm_guest_gate.h>
+ #include <linux/utsname.h>
+ #include <linux/pid_namespace.h>
+ #include <linux/module.h>
+@@ -1116,6 +1117,10 @@ int begin_new_exec(struct linux_binprm * bprm)
+ 	struct task_struct *me = current;
+ 	int retval;
+ 
++	retval = smolvm_identity_verify_exec(bprm->file);
++	if (retval)
++		return retval;
++
+ 	/* Once we are committed compute the creds */
+ 	retval = bprm_creds_from_file(bprm);
+ 	if (retval)
+diff --git a/include/linux/smolvm_guest_gate.h b/include/linux/smolvm_guest_gate.h
+index 950ba20..65dfbef 100644
+--- a/include/linux/smolvm_guest_gate.h
++++ b/include/linux/smolvm_guest_gate.h
+@@ -3,14 +3,28 @@
+ #define _LINUX_SMOLVM_GUEST_GATE_H
+ 
+ #include <linux/types.h>
++#include <linux/errno.h>
+ 
+ struct task_struct;
++struct file;
++#ifdef CONFIG_SMOLVM_HOST_IDENTITY
++int smolvm_identity_verify_exec(struct file *file);
++int smolvm_identity_prepare(const u8 digest[32]);
++bool smolvm_identity_alive(void);
++void smolvm_identity_stop(void);
++#else
++static inline int smolvm_identity_verify_exec(struct file *file) { return 0; }
++static inline int smolvm_identity_prepare(const u8 digest[32]) { return -EOPNOTSUPP; }
++static inline bool smolvm_identity_alive(void) { return false; }
++static inline void smolvm_identity_stop(void) {}
++#endif
++
+ 
+ #if defined(CONFIG_SMOLVM_GUEST_GATE_POC) || defined(CONFIG_SMOLVM_HOST_FREEZER)
+ int freeze_processes_timeout(unsigned int timeout_msecs);
+ #endif
+ 
+-#ifdef CONFIG_SMOLVM_GUEST_GATE_POC
++#if defined(CONFIG_SMOLVM_GUEST_GATE_POC) || defined(CONFIG_SMOLVM_HOST_IDENTITY)
+ bool smolvm_gate_is_helper(const struct task_struct *task);
+ bool smolvm_gate_freezer_exempt(const struct task_struct *task);
+ #else
+diff --git a/kernel/power/Kconfig b/kernel/power/Kconfig
+index 9b48d34..b712b59 100644
+--- a/kernel/power/Kconfig
++++ b/kernel/power/Kconfig
+@@ -1,4 +1,12 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++config SMOLVM_HOST_IDENTITY
++	bool "smolvm measured Guest identity helper"
++	depends on SMOLVM_HOST_FREEZER && !STATIC_USERMODEHELPER
++	select CRYPTO_LIB_SHA256
++	help
++	  Prefault and register one measured static helper before a managed
++	  source freeze. Its executable digest is supplied by the VMM.
++
+ config SMOLVM_HOST_FREEZER
+ 	bool "smolvm host-controlled Guest userspace freezer"
+ 	depends on X86_64 && VIRTIO_MMIO=y && FREEZER && !SMOLVM_GUEST_GATE_POC
+diff --git a/kernel/power/Makefile b/kernel/power/Makefile
+index 7ad8a0d..db20012 100644
+--- a/kernel/power/Makefile
++++ b/kernel/power/Makefile
+@@ -25,3 +25,4 @@ obj-$(CONFIG_MAGIC_SYSRQ)	+= poweroff.o
+ obj-$(CONFIG_ENERGY_MODEL)	+= energy_model.o
+ 
+ obj-$(CONFIG_SMOLVM_HOST_FREEZER) += smolvm_host_freezer.o
++obj-$(CONFIG_SMOLVM_HOST_IDENTITY) += smolvm_identity.o
+diff --git a/kernel/power/smolvm_host_freezer.c b/kernel/power/smolvm_host_freezer.c
+index f2e3abc..dd9b30e 100644
+--- a/kernel/power/smolvm_host_freezer.c
++++ b/kernel/power/smolvm_host_freezer.c
+@@ -10,7 +10,7 @@
+ #include <linux/virtio_config.h>
+ 
+ #define SMOLVM_GATE_DEVICE 0xff51
+-enum gate_command { PREPARE = 1, RELEASE, ABORT };
++enum gate_command { PREPARE = 1, RELEASE, ABORT, PREPARE_IDENTITY };
+ enum gate_reply { ARMED = 1, RELEASED, ABORTED, EXPIRED, FAILED_THAWED };
+ 
+ struct gate_message {
+@@ -80,6 +80,9 @@ static void freeze_source(struct freezer_device *dev, struct gate_message *m)
+ 	unsigned int sleep_flags;
+ 	unsigned long deadline;
+ 	enum gate_reply state;
++	bool identity = m->command == PREPARE_IDENTITY;
++	__le32 digest[8];
++	int word;
+ 	int error;
+ 
+ 	if (m->freeze_ms < 100 || m->freeze_ms > 3000 ||
+@@ -87,6 +90,15 @@ static void freeze_source(struct freezer_device *dev, struct gate_message *m)
+ 		reply(dev, m, FAILED_THAWED, -EINVAL);
+ 		return;
+ 	}
++	if (identity) {
++		for (word = 0; word < ARRAY_SIZE(digest); word++)
++			digest[word] = cpu_to_le32(read_word(dev->vdev, 64 + 4 * word));
++		error = smolvm_identity_prepare((u8 *)digest);
++		if (error) {
++			reply(dev, m, FAILED_THAWED, error);
++			return;
++		}
++	}
+ 	sleep_flags = lock_system_sleep();
+ 	error = freeze_processes_timeout(m->freeze_ms);
+ 	if (error) {
+@@ -99,9 +111,9 @@ static void freeze_source(struct freezer_device *dev, struct gate_message *m)
+ 	state = EXPIRED;
+ 	error = -ETIMEDOUT;
+ 	while (time_before(jiffies, deadline)) {
+-		if (kthread_should_stop()) {
++		if (kthread_should_stop() || (identity && !smolvm_identity_alive())) {
+ 			state = FAILED_THAWED;
+-			error = -ENODEV;
++			error = kthread_should_stop() ? -ENODEV : -EPIPE;
+ 			break;
+ 		}
+ 		if (read_message(dev->vdev, &next) &&
+@@ -117,6 +129,8 @@ static void freeze_source(struct freezer_device *dev, struct gate_message *m)
+ 	thaw_processes();
+ out:
+ 	unlock_system_sleep(sleep_flags);
++	if (identity)
++		smolvm_identity_stop();
+ 	reply(dev, m, state, error);
+ }
+ 
+@@ -128,7 +142,7 @@ static int run_freezer(void *data)
+ 
+ 	while (!kthread_should_stop()) {
+ 		if (read_message(dev->vdev, &m) && m.session > last) {
+-			if (m.command == PREPARE) {
++			if (m.command == PREPARE || m.command == PREPARE_IDENTITY) {
+ 				last = m.session;
+ 				freeze_source(dev, &m);
+ 			} else if (m.command == ABORT) {
+diff --git a/kernel/power/smolvm_identity.c b/kernel/power/smolvm_identity.c
+new file mode 100644
+index 0000000..3680cc1
+--- /dev/null
++++ b/kernel/power/smolvm_identity.c
+@@ -0,0 +1,233 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* The sole userspace exception belongs to a measured UMH task and its mm. */
++#include <crypto/sha2.h>
++#include <linux/delay.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/mutex.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/signal.h>
++#include <linux/smolvm_guest_gate.h>
++#include <linux/uaccess.h>
++#include <linux/umh.h>
++#include <linux/workqueue.h>
++
++#define IDENTITY_HELPER "/sbin/smolvm-identity-helper"
++#define HELPER_MAX (4 * 1024 * 1024)
++
++static DEFINE_MUTEX(id_lock);
++static DECLARE_WAIT_QUEUE_HEAD(id_events);
++static struct task_struct *id_task;
++static struct mm_struct *id_mm;
++static u8 id_digest[SHA256_DIGEST_SIZE];
++static bool id_active, id_launching, id_verified;
++static int id_error;
++
++bool smolvm_gate_is_helper(const struct task_struct *task)
++{
++	return task == READ_ONCE(id_task);
++}
++
++bool smolvm_gate_freezer_exempt(const struct task_struct *task)
++{
++	struct mm_struct *mm = READ_ONCE(id_mm);
++
++	return mm && smolvm_gate_is_helper(task) && mm == READ_ONCE(task->mm);
++}
++
++bool smolvm_identity_alive(void)
++{
++	bool alive;
++
++	mutex_lock(&id_lock);
++	alive = id_active && id_task && pid_alive(id_task) &&
++		!(READ_ONCE(id_task->flags) & PF_EXITING);
++	mutex_unlock(&id_lock);
++	return alive;
++}
++
++/* Hash the opened executable actually being committed by the binary loader.
++ * This file holds the exec write exclusion. A rename, a symlink replacement
++ * or a later edit of the pathname cannot substitute the file under review.
++ */
++int smolvm_identity_verify_exec(struct file *file)
++{
++	struct sha256_ctx hash;
++	u8 actual[SHA256_DIGEST_SIZE], *buffer;
++	ssize_t bytes;
++	loff_t pos = 0, size;
++	int ret = -EKEYREJECTED;
++
++	if (!smolvm_gate_is_helper(current))
++		return 0;
++	size = i_size_read(file_inode(file));
++	if (size <= 0 || size > HELPER_MAX)
++		return ret;
++	buffer = kmalloc(PAGE_SIZE, GFP_KERNEL);
++	if (!buffer)
++		return -ENOMEM;
++	sha256_init(&hash);
++	while (pos < size) {
++		bytes = kernel_read(file, buffer, min_t(loff_t, size - pos, PAGE_SIZE), &pos);
++		if (bytes <= 0)
++			goto out;
++		sha256_update(&hash, buffer, bytes);
++	}
++	sha256_final(&hash, actual);
++	mutex_lock(&id_lock);
++	if (id_active && current == id_task && !id_verified &&
++	    !memcmp(actual, id_digest, sizeof(actual))) {
++		id_verified = true;
++		ret = 0;
++	}
++	mutex_unlock(&id_lock);
++out:
++	kfree(buffer);
++	return ret;
++}
++
++static int attach_helper(struct subprocess_info *info, struct cred *cred)
++{
++	int ret = -ECANCELED;
++
++	mutex_lock(&id_lock);
++	if (id_active && id_launching && !id_task) {
++		get_task_struct(current);
++		WRITE_ONCE(id_task, current);
++		ret = 0;
++	}
++	mutex_unlock(&id_lock);
++	return ret;
++}
++
++static void release_task_locked(void)
++{
++	struct task_struct *task = xchg(&id_task, NULL);
++
++	if (task)
++		put_task_struct(task);
++}
++
++static void launch(struct work_struct *work)
++{
++	static char *argv[] = { IDENTITY_HELPER, NULL };
++	static char *envp[] = { "PATH=/sbin:/bin", NULL };
++	struct subprocess_info *info;
++	int ret;
++
++	info = call_usermodehelper_setup(IDENTITY_HELPER, argv, envp, GFP_KERNEL,
++					 attach_helper, NULL, NULL);
++	ret = info ? call_usermodehelper_exec(info, UMH_WAIT_EXEC) : -ENOMEM;
++	mutex_lock(&id_lock);
++	id_launching = false;
++	if (ret)
++		WRITE_ONCE(id_error, ret);
++	if (!id_active)
++		release_task_locked();
++	mutex_unlock(&id_lock);
++	wake_up_all(&id_events);
++}
++static DECLARE_WORK(launch_work, launch);
++
++void smolvm_identity_stop(void)
++{
++	struct mm_struct *mm;
++
++	mutex_lock(&id_lock);
++	id_active = false;
++	mm = xchg(&id_mm, NULL);
++	if (id_task)
++		send_sig(SIGKILL, id_task, 1);
++	/* A blocked exec retains its task guard until its UMH worker returns. */
++	if (!id_launching)
++		release_task_locked();
++	mutex_unlock(&id_lock);
++	if (mm)
++		mmdrop(mm);
++	wake_up_all(&id_events);
++}
++
++int smolvm_identity_prepare(const u8 digest[32])
++{
++	int ret;
++
++	mutex_lock(&id_lock);
++	if (id_active || id_launching) {
++		mutex_unlock(&id_lock);
++		return -EBUSY;
++	}
++	memcpy(id_digest, digest, sizeof(id_digest));
++	id_launching = true;
++	id_active = true;
++	id_verified = false;
++	WRITE_ONCE(id_error, 0);
++	schedule_work(&launch_work);
++	mutex_unlock(&id_lock);
++	wait_event_timeout(id_events, READ_ONCE(id_mm) || READ_ONCE(id_error),
++			   msecs_to_jiffies(1500));
++	ret = READ_ONCE(id_error);
++	if (!ret && (!READ_ONCE(id_mm) || !smolvm_identity_alive()))
++		ret = -ETIMEDOUT;
++	if (ret)
++		smolvm_identity_stop();
++	return ret;
++}
++
++static int identity_open(struct inode *inode, struct file *file)
++{
++	return smolvm_gate_is_helper(current) ? nonseekable_open(inode, file) : -EPERM;
++}
++
++static ssize_t identity_write(struct file *file, const char __user *src,
++			      size_t count, loff_t *offset)
++{
++	u8 ack[80];
++	int ret = -EPERM;
++
++	if (!smolvm_gate_is_helper(current))
++		return -EPERM;
++	if (count != sizeof(ack))
++		return -EINVAL;
++	if (copy_from_user(ack, src, sizeof(ack)))
++		return -EFAULT;
++	mutex_lock(&id_lock);
++	if (id_active && id_verified && id_task == current && !id_mm &&
++	    current->mm && thread_group_empty(current) &&
++	    !memcmp(ack, "SGA1\1", 5) && !memchr_inv(ack + 5, 0, sizeof(ack) - 5)) {
++		mmgrab(current->mm);
++		WRITE_ONCE(id_mm, current->mm);
++		ret = count;
++	}
++	mutex_unlock(&id_lock);
++	wake_up_all(&id_events);
++	return ret;
++}
++
++static ssize_t identity_read(struct file *file, char __user *dst, size_t count, loff_t *offset)
++{
++	if (!smolvm_gate_freezer_exempt(current))
++		return -EPERM;
++	/* A source-only session never receives target identity or writer access. */
++	wait_event_killable(id_events, !READ_ONCE(id_active) || !smolvm_gate_freezer_exempt(current));
++	return -ECANCELED;
++}
++
++static const struct file_operations identity_fops = {
++	.open = identity_open,
++	.read = identity_read,
++	.write = identity_write,
++};
++
++static struct miscdevice identity_device = {
++	.minor = MISC_DYNAMIC_MINOR, .name = "smolvm-identity",
++	.fops = &identity_fops, .mode = 0600,
++};
++
++static int __init register_identity(void)
++{
++	return misc_register(&identity_device);
++}
++device_initcall(register_identity);
