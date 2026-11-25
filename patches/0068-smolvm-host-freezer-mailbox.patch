@@ -1,0 +1,266 @@
+diff --git a/include/linux/smolvm_guest_gate.h b/include/linux/smolvm_guest_gate.h
+index e587d50..950ba20 100644
+--- a/include/linux/smolvm_guest_gate.h
++++ b/include/linux/smolvm_guest_gate.h
+@@ -6,10 +6,13 @@
+ 
+ struct task_struct;
+ 
++#if defined(CONFIG_SMOLVM_GUEST_GATE_POC) || defined(CONFIG_SMOLVM_HOST_FREEZER)
++int freeze_processes_timeout(unsigned int timeout_msecs);
++#endif
++
+ #ifdef CONFIG_SMOLVM_GUEST_GATE_POC
+ bool smolvm_gate_is_helper(const struct task_struct *task);
+ bool smolvm_gate_freezer_exempt(const struct task_struct *task);
+-int freeze_processes_timeout(unsigned int timeout_msecs);
+ #else
+ static inline bool smolvm_gate_is_helper(const struct task_struct *task)
+ {
+diff --git a/kernel/power/Kconfig b/kernel/power/Kconfig
+index 62473ca..9b48d34 100644
+--- a/kernel/power/Kconfig
++++ b/kernel/power/Kconfig
+@@ -1,4 +1,12 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++config SMOLVM_HOST_FREEZER
++	bool "smolvm host-controlled Guest userspace freezer"
++	depends on X86_64 && VIRTIO_MMIO=y && FREEZER && !SMOLVM_GUEST_GATE_POC
++	help
++	  Accept bounded source-freeze requests from a dedicated virtio device.
++	  One kernel thread freezes and thaws userspace. The device exposes no
++	  character node to the Guest. Enable only in managed smolvm profiles.
++
+ config SMOLVM_GUEST_GATE_POC
+ 	bool "smolvm experimental guest freezer gate"
+ 	depends on X86_64 && FREEZER && !STATIC_USERMODEHELPER
+diff --git a/kernel/power/Makefile b/kernel/power/Makefile
+index 918a059..7ad8a0d 100644
+--- a/kernel/power/Makefile
++++ b/kernel/power/Makefile
+@@ -23,3 +23,5 @@ obj-$(CONFIG_PM_WAKELOCKS)	+= wakelock.o
+ obj-$(CONFIG_MAGIC_SYSRQ)	+= poweroff.o
+ 
+ obj-$(CONFIG_ENERGY_MODEL)	+= energy_model.o
++
++obj-$(CONFIG_SMOLVM_HOST_FREEZER) += smolvm_host_freezer.o
+diff --git a/kernel/power/process.c b/kernel/power/process.c
+index ba5d760..07d5b94 100644
+--- a/kernel/power/process.c
++++ b/kernel/power/process.c
+@@ -160,7 +160,7 @@ int freeze_processes(void)
+ 	return freeze_user_processes(freeze_timeout_msecs);
+ }
+ 
+-#ifdef CONFIG_SMOLVM_GUEST_GATE_POC
++#if defined(CONFIG_SMOLVM_GUEST_GATE_POC) || defined(CONFIG_SMOLVM_HOST_FREEZER)
+ int freeze_processes_timeout(unsigned int timeout_msecs)
+ {
+ 	return freeze_user_processes(timeout_msecs);
+diff --git a/kernel/power/smolvm_host_freezer.c b/kernel/power/smolvm_host_freezer.c
+new file mode 100644
+index 0000000..f2e3abc
+--- /dev/null
++++ b/kernel/power/smolvm_host_freezer.c
+@@ -0,0 +1,201 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Source VM protocol. Target activation requires a separately gated restore. */
++#include <linux/freezer.h>
++#include <linux/kthread.h>
++#include <linux/module.h>
++#include <linux/slab.h>
++#include <linux/smolvm_guest_gate.h>
++#include <linux/suspend.h>
++#include <linux/virtio.h>
++#include <linux/virtio_config.h>
++
++#define SMOLVM_GATE_DEVICE 0xff51
++enum gate_command { PREPARE = 1, RELEASE, ABORT };
++enum gate_reply { ARMED = 1, RELEASED, ABORTED, EXPIRED, FAILED_THAWED };
++
++struct gate_message {
++	u32 revision, session, command, freeze_ms, hold_ms, nonce[4];
++};
++
++struct freezer_device {
++	struct virtio_device *vdev;
++	struct task_struct *thread;
++	wait_queue_head_t events;
++	atomic_t updates;
++};
++
++static u32 read_word(struct virtio_device *vdev, unsigned int offset)
++{
++	__le32 value;
++
++	vdev->config->get(vdev, offset, &value, sizeof(value));
++	return le32_to_cpu(value);
++}
++
++static void write_word(struct virtio_device *vdev, unsigned int offset, u32 word)
++{
++	__le32 value = cpu_to_le32(word);
++
++	vdev->config->set(vdev, offset, &value, sizeof(value));
++}
++
++static bool read_message(struct virtio_device *vdev, struct gate_message *m)
++{
++	int i;
++
++	m->revision = read_word(vdev, 0);
++	if (!m->revision)
++		return false;
++	m->session = read_word(vdev, 4);
++	m->command = read_word(vdev, 8);
++	m->freeze_ms = read_word(vdev, 12);
++	m->hold_ms = read_word(vdev, 16);
++	for (i = 0; i < ARRAY_SIZE(m->nonce); i++)
++		m->nonce[i] = read_word(vdev, 20 + i * 4);
++	return m->revision == read_word(vdev, 0);
++}
++
++static void reply(struct freezer_device *dev, struct gate_message *m,
++		  enum gate_reply phase, int error)
++{
++	int i;
++
++	write_word(dev->vdev, 36, m->session);
++	for (i = 0; i < ARRAY_SIZE(m->nonce); i++)
++		write_word(dev->vdev, 40 + i * 4, m->nonce[i]);
++	write_word(dev->vdev, 56, error);
++	/* The final write commits the acknowledgement for this challenge. */
++	write_word(dev->vdev, 60, phase);
++}
++
++static void wait_update(struct freezer_device *dev, unsigned long timeout)
++{
++	wait_event_timeout(dev->events, kthread_should_stop() ||
++			   atomic_xchg(&dev->updates, 0), timeout);
++}
++
++static void freeze_source(struct freezer_device *dev, struct gate_message *m)
++{
++	struct gate_message next;
++	unsigned int sleep_flags;
++	unsigned long deadline;
++	enum gate_reply state;
++	int error;
++
++	if (m->freeze_ms < 100 || m->freeze_ms > 3000 ||
++	    m->hold_ms < 100 || m->hold_ms > 60000) {
++		reply(dev, m, FAILED_THAWED, -EINVAL);
++		return;
++	}
++	sleep_flags = lock_system_sleep();
++	error = freeze_processes_timeout(m->freeze_ms);
++	if (error) {
++		/* The PM freezer has unwound all tasks on a failed freeze. */
++		state = FAILED_THAWED;
++		goto out;
++	}
++	reply(dev, m, ARMED, 0);
++	deadline = jiffies + msecs_to_jiffies(m->hold_ms);
++	state = EXPIRED;
++	error = -ETIMEDOUT;
++	while (time_before(jiffies, deadline)) {
++		if (kthread_should_stop()) {
++			state = FAILED_THAWED;
++			error = -ENODEV;
++			break;
++		}
++		if (read_message(dev->vdev, &next) &&
++		    next.session == m->session &&
++		    !memcmp(next.nonce, m->nonce, sizeof(m->nonce)) &&
++		    (next.command == RELEASE || next.command == ABORT)) {
++			state = next.command == RELEASE ? RELEASED : ABORTED;
++			error = 0;
++			break;
++		}
++		wait_update(dev, msecs_to_jiffies(10));
++	}
++	thaw_processes();
++out:
++	unlock_system_sleep(sleep_flags);
++	reply(dev, m, state, error);
++}
++
++static int run_freezer(void *data)
++{
++	struct freezer_device *dev = data;
++	struct gate_message m;
++	u32 last = 0;
++
++	while (!kthread_should_stop()) {
++		if (read_message(dev->vdev, &m) && m.session > last) {
++			if (m.command == PREPARE) {
++				last = m.session;
++				freeze_source(dev, &m);
++			} else if (m.command == ABORT) {
++				/* A host may cancel before the driver sees PREPARE. */
++				last = m.session;
++				reply(dev, &m, ABORTED, 0);
++			}
++		}
++		wait_update(dev, HZ);
++	}
++	return 0;
++}
++
++static int freezer_probe(struct virtio_device *vdev)
++{
++	struct freezer_device *dev;
++	int ret;
++
++	dev = devm_kzalloc(&vdev->dev, sizeof(*dev), GFP_KERNEL);
++	if (!dev)
++		return -ENOMEM;
++	dev->vdev = vdev;
++	init_waitqueue_head(&dev->events);
++	vdev->priv = dev;
++	/* MMIO allocates the config-change IRQ even for a queue-less device. */
++	ret = virtio_find_vqs(vdev, 0, NULL, NULL, NULL);
++	if (ret)
++		return ret;
++	virtio_device_ready(vdev);
++	dev->thread = kthread_run(run_freezer, dev, "smolvm-freezer");
++	if (IS_ERR(dev->thread)) {
++		virtio_reset_device(vdev);
++		vdev->config->del_vqs(vdev);
++		return PTR_ERR(dev->thread);
++	}
++	return 0;
++}
++
++static void freezer_remove(struct virtio_device *vdev)
++{
++	struct freezer_device *dev = vdev->priv;
++
++	kthread_stop(dev->thread);
++	virtio_reset_device(vdev);
++	vdev->config->del_vqs(vdev);
++}
++
++static void freezer_config_changed(struct virtio_device *vdev)
++{
++	struct freezer_device *dev = vdev->priv;
++
++	atomic_set(&dev->updates, 1);
++	wake_up(&dev->events);
++}
++
++static const struct virtio_device_id freezer_ids[] = {
++	{ SMOLVM_GATE_DEVICE, VIRTIO_DEV_ANY_ID },
++	{ 0 },
++};
++
++static struct virtio_driver freezer_driver = {
++	.driver.name = "smolvm-host-freezer",
++	.driver.owner = THIS_MODULE,
++	.id_table = freezer_ids,
++	.probe = freezer_probe,
++	.remove = freezer_remove,
++	.config_changed = freezer_config_changed,
++};
++
++module_virtio_driver(freezer_driver);
