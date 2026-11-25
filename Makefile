@@ -10,6 +10,8 @@ ABI_VERSION = 5
 FULL_VERSION = 5.5.0
 TIMESTAMP = "Mon Jun  1 16:28:39 CEST 2026"
 
+KERNEL_CONFIG_FRAGMENTS ?=
+
 KERNEL_FLAGS = KBUILD_BUILD_TIMESTAMP=$(TIMESTAMP)
 KERNEL_FLAGS += KBUILD_BUILD_USER=root
 KERNEL_FLAGS += KBUILD_BUILD_HOST=libkrunfw
@@ -113,13 +115,21 @@ $(KERNEL_TARBALL):
 		printf '%s  %s\n' '$(KERNEL_SHA256)' "$@.partial" | shasum -a 256 -c -; \
 		mv "$@.partial" "$@"
 
-$(KERNEL_SOURCES): $(KERNEL_TARBALL)
-	tar xf $(KERNEL_TARBALL)
-	for patch in $(KERNEL_PATCHES); do patch -p1 -d $(KERNEL_SOURCES) < "$$patch"; done
-	cp config-libkrunfw$(VARIANT)_$(GUESTARCH) $(KERNEL_SOURCES)/.config
-	cd $(KERNEL_SOURCES) ; $(MAKE) olddefconfig
+$(KERNEL_SOURCES): | $(KERNEL_TARBALL)
+	@set -e; stage=$$(mktemp -d ./krunfw-source.XXXXXX); \
+	trap 'rm -rf "$$stage"' EXIT; \
+	tar xf $(KERNEL_TARBALL) -C "$$stage"; \
+	for patch in $(KERNEL_PATCHES); do patch -p1 -d "$$stage/$(KERNEL_SOURCES)" < "$$patch"; done; \
+	mv "$$stage/$(KERNEL_SOURCES)" "$(KERNEL_SOURCES)"
 
-$(KERNEL_BINARY_$(GUESTARCH)): $(KERNEL_SOURCES)
+# Recheck the selected fragment set, even when one was removed or reordered.
+# The helper preserves .config's timestamp for identical inputs.
+.PHONY: check-kernel-config
+$(KERNEL_SOURCES)/.config: check-kernel-config | $(KERNEL_SOURCES)
+	python3 scripts/configure-kernel.py --make "$(MAKE)" "$(KERNEL_SOURCES)" \
+		config-libkrunfw$(VARIANT)_$(GUESTARCH) $(KERNEL_CONFIG_FRAGMENTS)
+
+$(KERNEL_BINARY_$(GUESTARCH)): $(KERNEL_SOURCES)/.config
 	cd $(KERNEL_SOURCES) ; rm -f .version ; $(MAKE) $(MAKEFLAGS) $(KERNEL_FLAGS)
 
 ifeq ($(OS),Darwin)

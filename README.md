@@ -19,6 +19,12 @@ make
 sudo make install
 ```
 
+To apply a kernel profile to a fresh source build, pass the ordered fragment
+paths to make. For the downstream x86-64 freezer profile, run
+`make KERNEL_CONFIG_FRAGMENTS=config-fragments/deep-x86_64.config`.
+Later fragments override earlier settings. The build checks each requested
+value after `olddefconfig` and reports options that the kernel could not select.
+
 ### Linux (SEV variant)
 
 #### Requirements
