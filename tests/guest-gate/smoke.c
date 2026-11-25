@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -229,6 +230,7 @@ int main(void)
 	const size_t length = SGP_COUNTER_COUNT * sizeof(*counters);
 	uint64_t initial[SGP_COUNTER_COUNT] = { 0 };
 	struct sgp_request request;
+	struct stat counter_info;
 	int counter_file;
 
 	atexit(cleanup);
@@ -244,6 +246,12 @@ int main(void)
 	if (counter_file < 0)
 		fail("create " SGP_COUNTERS);
 	own_counter_file = 1;
+	if (fstat(counter_file, &counter_info) < 0)
+		fail("stat " SGP_COUNTERS);
+	if (counter_info.st_uid != 0) {
+		fprintf(stderr, "counter file must belong to Guest root; mount a Guest tmpfs on /run\n");
+		return 1;
+	}
 	if (ftruncate(counter_file, length) < 0)
 		fail("size counters");
 	counters = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, counter_file, 0);

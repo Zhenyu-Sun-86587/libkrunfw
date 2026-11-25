@@ -32,8 +32,11 @@ tests/guest-gate/build.sh /path/to/patched/linux-6.18.60 /tmp/guest-gate
 
 ## Run in an isolated Guest
 
-Boot the test kernel with two vCPUs. Mount procfs at `/proc` and provide a
-writable `/run`. Copy both executables into the Guest. The kernel looks up
+Boot the test kernel with two vCPUs. Mount procfs at `/proc` and a
+Guest-owned tmpfs at `/run`. The helper requires the counter file created
+there to belong to UID 0 as seen by the Guest. A host-UID-mapped virtiofs
+directory can give that file the VMM user's UID. Copy both executables into
+the Guest. The kernel looks up
 the helper in its initial filesystem namespace, so install it in the Guest
 system root.
 
