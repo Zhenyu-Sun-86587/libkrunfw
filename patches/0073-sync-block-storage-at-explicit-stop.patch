@@ -1,0 +1,189 @@
+diff --git a/block/bdev.c b/block/bdev.c
+index 02d7503..3d3912e 100644
+--- a/block/bdev.c
++++ b/block/bdev.c
+@@ -1256,14 +1256,16 @@ void bdev_mark_dead(struct block_device *bdev, bool surprise)
+  */
+ EXPORT_SYMBOL_GPL(bdev_mark_dead);
+ 
+-void sync_bdevs(bool wait)
++int sync_bdevs(bool wait)
+ {
+ 	struct inode *inode, *old_inode = NULL;
++	int error = 0;
+ 
+ 	spin_lock(&blockdev_superblock->s_inode_list_lock);
+ 	list_for_each_entry(inode, &blockdev_superblock->s_inodes, i_sb_list) {
+ 		struct address_space *mapping = inode->i_mapping;
+ 		struct block_device *bdev;
++		int ret = 0;
+ 
+ 		spin_lock(&inode->i_lock);
+ 		if (inode->i_state & (I_FREEING|I_WILL_FREE|I_NEW) ||
+@@ -1296,16 +1298,19 @@ void sync_bdevs(bool wait)
+ 			 * fsync(2). See filemap_fdatawait_keep_errors() for
+ 			 * details.
+ 			 */
+-			filemap_fdatawait_keep_errors(inode->i_mapping);
++			ret = filemap_fdatawait_keep_errors(inode->i_mapping);
+ 		} else {
+-			filemap_fdatawrite(inode->i_mapping);
++			ret = filemap_fdatawrite(inode->i_mapping);
+ 		}
+ 		mutex_unlock(&bdev->bd_disk->open_mutex);
++		if (!error)
++			error = ret;
+ 
+ 		spin_lock(&blockdev_superblock->s_inode_list_lock);
+ 	}
+ 	spin_unlock(&blockdev_superblock->s_inode_list_lock);
+ 	iput(old_inode);
++	return error;
+ }
+ 
+ /*
+diff --git a/include/linux/blkdev.h b/include/linux/blkdev.h
+index 47b06e5..58c15c6 100644
+--- a/include/linux/blkdev.h
++++ b/include/linux/blkdev.h
+@@ -1780,7 +1780,7 @@ void invalidate_bdev(struct block_device *bdev);
+ int sync_blockdev(struct block_device *bdev);
+ int sync_blockdev_range(struct block_device *bdev, loff_t lstart, loff_t lend);
+ int sync_blockdev_nowait(struct block_device *bdev);
+-void sync_bdevs(bool wait);
++int sync_bdevs(bool wait);
+ void bdev_statx(const struct path *path, struct kstat *stat, u32 request_mask);
+ void printk_all_partitions(void);
+ int __init early_lookup_bdev(const char *pathname, dev_t *dev);
+@@ -1796,8 +1796,9 @@ static inline int sync_blockdev_nowait(struct block_device *bdev)
+ {
+ 	return 0;
+ }
+-static inline void sync_bdevs(bool wait)
++static inline int sync_bdevs(bool wait)
+ {
++	return 0;
+ }
+ static inline void bdev_statx(const struct path *path, struct kstat *stat,
+ 		u32 request_mask)
+diff --git a/kernel/power/smolvm_host_freezer.c b/kernel/power/smolvm_host_freezer.c
+index 8794de6..8748920 100644
+--- a/kernel/power/smolvm_host_freezer.c
++++ b/kernel/power/smolvm_host_freezer.c
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* A measured parked task set is inherited by a quarantined target. */
++#include <linux/blkdev.h>
+ #include <linux/freezer.h>
++#include <linux/fs.h>
+ #include <linux/kthread.h>
+ #include <linux/module.h>
+ #include <linux/slab.h>
+@@ -10,8 +12,9 @@
+ #include <linux/virtio_config.h>
+ 
+ #define SMOLVM_GATE_DEVICE 0xff51
+-enum gate_command { PREPARE = 1, RELEASE, ABORT, PREPARE_IDENTITY, PARK, SET_TARGET, ACTIVATE, PARK_NETWORK, SET_TARGET_NETWORK };
+-enum gate_reply { ARMED = 1, RELEASED, ABORTED, EXPIRED, FAILED_THAWED, PARKED, IDENTITY_APPLIED, FAILED_HELD, NETWORK_PARKED };
++#define SMOLVM_GATE_F_STOP_BARRIER 0
++enum gate_command { PREPARE = 1, RELEASE, ABORT, PREPARE_IDENTITY, PARK, SET_TARGET, ACTIVATE, PARK_NETWORK, SET_TARGET_NETWORK, PARK_STOP };
++enum gate_reply { ARMED = 1, RELEASED, ABORTED, EXPIRED, FAILED_THAWED, PARKED, IDENTITY_APPLIED, FAILED_HELD, NETWORK_PARKED, STOP_PARKED };
+ 
+ struct gate_message {
+ 	u32 revision, session, command, freeze_ms, hold_ms, nonce[4];
+@@ -83,6 +86,35 @@ static void read_config_bytes(struct virtio_device *vdev, u32 offset, void *dst,
+ 		words[i] = cpu_to_le32(read_word(vdev, offset + 4 * i));
+ }
+ 
++static void sync_stop_super(struct super_block *sb, void *data)
++{
++	int *error = data;
++
++	/* System storage is block-backed. A frozen user-space filesystem
++	 * daemon cannot service sync and is outside this barrier.
++	 */
++	if (*error || !sb->s_bdev || sb_rdonly(sb))
++		return;
++	*error = sync_filesystem(sb);
++	if (!*error)
++		*error = errseq_check(&sb->s_wb_err, 0);
++}
++
++static int sync_stop_storage(void)
++{
++	int error = 0;
++
++	/* User tasks are frozen while the vCPUs and devices can still
++	 * complete I/O. Include writes through raw block device handles.
++	 */
++	iterate_supers(sync_stop_super, &error);
++	if (!error)
++		error = sync_bdevs(false);
++	if (!error)
++		error = sync_bdevs(true);
++	return error;
++}
++
+ /* Only an explicit decision can leave this stage. The old source timer,
+  * source release, a dead helper or a device removal cannot activate a child.
+  */
+@@ -99,7 +131,8 @@ static bool park_users(struct freezer_device *dev, struct gate_message *source,
+ 		*error = -EINVAL;
+ 		return true;
+ 	}
+-	reply(dev, source, source->command == PARK_NETWORK ? NETWORK_PARKED : PARKED, 0);
++	reply(dev, source, source->command == PARK_STOP ? STOP_PARKED :
++	      source->command == PARK_NETWORK ? NETWORK_PARKED : PARKED, 0);
+ 	while (!kthread_should_stop()) {
+ 		if (!read_message(dev->vdev, &m))
+ 			goto wait;
+@@ -110,7 +143,8 @@ static bool park_users(struct freezer_device *dev, struct gate_message *source,
+ 			*error = 0;
+ 			return true;
+ 		}
+-		if (!rebound && (m.command == SET_TARGET || m.command == SET_TARGET_NETWORK) &&
++		if (!rebound && source->command != PARK_STOP &&
++		    (m.command == SET_TARGET || m.command == SET_TARGET_NETWORK) &&
+ 		    memcmp(m.nonce, source->nonce, sizeof(m.nonce))) {
+ 			bool network = m.command == SET_TARGET_NETWORK;
+ 			read_config_bytes(dev->vdev, 96, incoming, sizeof(incoming));
+@@ -194,7 +228,8 @@ static void freeze_source(struct freezer_device *dev, struct gate_message *m)
+ 			error = kthread_should_stop() ? -ENODEV : -EPIPE;
+ 			break;
+ 		}
+-		if (identity && read_message(dev->vdev, &next) && (next.command == PARK || next.command == PARK_NETWORK) &&
++		if (identity && read_message(dev->vdev, &next) &&
++		    (next.command == PARK || next.command == PARK_NETWORK || next.command == PARK_STOP) &&
+ 		    next.session == m->session && !memcmp(next.nonce, m->nonce, sizeof(m->nonce))) {
+ 			*m = next;
+ 			if (m->command == PARK_NETWORK) {
+@@ -205,6 +240,14 @@ static void freeze_source(struct freezer_device *dev, struct gate_message *m)
+ 				}
+ 				network_parked = true;
+ 			}
++			if (m->command == PARK_STOP) {
++				error = virtio_has_feature(dev->vdev, SMOLVM_GATE_F_STOP_BARRIER) ?
++					sync_stop_storage() : -EOPNOTSUPP;
++				if (error) {
++					state = FAILED_THAWED;
++					break;
++				}
++			}
+ 			may_thaw = park_users(dev, m, &state, &error);
+ 			break;
+ 		}
+@@ -299,10 +342,14 @@ static const struct virtio_device_id freezer_ids[] = {
+ 	{ 0 },
+ };
+ 
++static const unsigned int freezer_features[] = { SMOLVM_GATE_F_STOP_BARRIER };
++
+ static struct virtio_driver freezer_driver = {
+ 	.driver.name = "smolvm-host-freezer",
+ 	.driver.owner = THIS_MODULE,
+ 	.id_table = freezer_ids,
++	.feature_table = freezer_features,
++	.feature_table_size = ARRAY_SIZE(freezer_features),
+ 	.probe = freezer_probe,
+ 	.remove = freezer_remove,
+ 	.config_changed = freezer_config_changed,
