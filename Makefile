@@ -4,6 +4,7 @@ KERNEL_SHA256 = 3c2f44ef6acc021a7ad444d9a2e6ec1ef488ff09368793d0004a6080f69d621e
 KERNEL_TARBALL = tarballs/$(KERNEL_VERSION).tar.xz
 KERNEL_SOURCES = $(KERNEL_VERSION)
 KERNEL_PATCHES = $(shell find patches/ -name "0*.patch" | sort)
+KERNEL_INPUTS = { printf '%s %s\n' '$(KERNEL_VERSION)' '$(KERNEL_SHA256)'; for p in $(KERNEL_PATCHES); do shasum -a 256 "$$p" || exit; done; }
 KERNEL_C_BUNDLE = kernel.c
 
 ABI_VERSION = 5
@@ -116,16 +117,27 @@ $(KERNEL_TARBALL):
 		mv "$@.partial" "$@"
 
 $(KERNEL_SOURCES): | $(KERNEL_TARBALL)
-	@set -e; stage=$$(mktemp -d ./krunfw-source.XXXXXX); \
+	@set -e; inputs=$$($(KERNEL_INPUTS)); stage=$$(mktemp -d ./krunfw-source.XXXXXX); \
 	trap 'rm -rf "$$stage"' EXIT; \
+	printf '%s  %s\n' '$(KERNEL_SHA256)' "$(KERNEL_TARBALL)" | shasum -a 256 -c -; \
 	tar xf $(KERNEL_TARBALL) -C "$$stage"; \
 	for patch in $(KERNEL_PATCHES); do patch -p1 -d "$$stage/$(KERNEL_SOURCES)" < "$$patch"; done; \
+	test "$$inputs" = "$$($(KERNEL_INPUTS))"; \
+	printf '%s\n' "$$inputs" > "$$stage/$(KERNEL_SOURCES)/.krunfw-source-inputs"; \
 	mv "$$stage/$(KERNEL_SOURCES)" "$(KERNEL_SOURCES)"
+
+.PHONY: check-kernel-sources
+check-kernel-sources: $(KERNEL_SOURCES)
+	@set -e; inputs=$$($(KERNEL_INPUTS)); stamp="$(KERNEL_SOURCES)/.krunfw-source-inputs"; \
+	if [ ! -f "$$stamp" ] || [ "$$inputs" != "$$(cat "$$stamp")" ]; then \
+		echo "Kernel sources were prepared with a different patch set. Run make clean before building." >&2; \
+		exit 1; \
+	fi
 
 # Recheck the selected fragment set, even when one was removed or reordered.
 # The helper preserves .config's timestamp for identical inputs.
 .PHONY: check-kernel-config
-$(KERNEL_SOURCES)/.config: check-kernel-config | $(KERNEL_SOURCES)
+$(KERNEL_SOURCES)/.config: check-kernel-config | check-kernel-sources
 	python3 scripts/configure-kernel.py --make "$(MAKE)" "$(KERNEL_SOURCES)" \
 		config-libkrunfw$(VARIANT)_$(GUESTARCH) $(KERNEL_CONFIG_FRAGMENTS)
 
@@ -133,9 +145,19 @@ $(KERNEL_BINARY_$(GUESTARCH)): $(KERNEL_SOURCES)/.config
 	cd $(KERNEL_SOURCES) ; rm -f .version ; $(MAKE) $(MAKEFLAGS) $(KERNEL_FLAGS)
 
 ifeq ($(OS),Darwin)
-$(KERNEL_C_BUNDLE):
+$(KERNEL_C_BUNDLE): | check-kernel-c-inputs
 	@echo "Building on macOS, using ./build_on_krunvm.sh"
-	./build_on_krunvm.sh
+	@set -e; inputs=$$($(KERNEL_INPUTS)); ./build_on_krunvm.sh; \
+	test "$$inputs" = "$$($(KERNEL_INPUTS))"; \
+	printf '%s\n' "$$inputs" > "$@.inputs"
+
+.PHONY: check-kernel-c-inputs
+check-kernel-c-inputs:
+	@set -e; artifact="$(KERNEL_C_BUNDLE)"; inputs=$$($(KERNEL_INPUTS)); \
+	if [ -f "$$artifact" ] && { [ ! -f "$$artifact.inputs" ] || [ "$$inputs" != "$$(cat "$$artifact.inputs")" ]; }; then \
+		echo "The macOS kernel bundle was built with a different patch set. Run make clean before building." >&2; \
+		exit 1; \
+	fi
 else
 $(KERNEL_C_BUNDLE): $(KERNEL_BINARY_$(GUESTARCH))
 	@echo "Generating $(KERNEL_C_BUNDLE) from $(KERNEL_BINARY_$(GUESTARCH))..."
@@ -184,4 +206,4 @@ else
 endif
 
 clean:
-	rm -fr $(KERNEL_SOURCES) $(KERNEL_C_BUNDLE) $(QBOOT_C_BUNDLE) $(INITRD_C_BUNDLE) $(KRUNFW_BINARY_$(OS))
+	rm -fr $(KERNEL_SOURCES) $(KERNEL_C_BUNDLE) $(KERNEL_C_BUNDLE).inputs $(QBOOT_C_BUNDLE) $(INITRD_C_BUNDLE) $(KRUNFW_BINARY_$(OS))
