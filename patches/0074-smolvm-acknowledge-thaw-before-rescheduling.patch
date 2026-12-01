@@ -1,0 +1,55 @@
+diff --git a/include/linux/freezer.h b/include/linux/freezer.h
+--- a/include/linux/freezer.h
++++ b/include/linux/freezer.h
+@@ -45,7 +45,8 @@
+ extern bool __refrigerator(bool check_kthr_stop);
+ extern int freeze_processes(void);
+ extern int freeze_kernel_threads(void);
+-extern void thaw_processes(void);
++extern void __thaw_processes(bool resched);
++#define thaw_processes() __thaw_processes(true)
+ extern void thaw_kernel_threads(void);
+ extern void thaw_process(struct task_struct *p);
+ 
+diff --git a/kernel/power/process.c b/kernel/power/process.c
+--- a/kernel/power/process.c
++++ b/kernel/power/process.c
+@@ -189,7 +189,7 @@
+ 	return error;
+ }
+ 
+-void thaw_processes(void)
++void __thaw_processes(bool resched)
+ {
+ 	struct task_struct *g, *p;
+ 	struct task_struct *curr = current;
+@@ -220,7 +220,8 @@
+ 
+ 	usermodehelper_enable();
+ 
+-	schedule();
++	if (resched)
++		schedule();
+ 	pr_info("Restarting tasks: Done\n");
+ 	trace_suspend_resume(TPS("thaw_processes"), 0, false);
+ }
+diff --git a/kernel/power/smolvm_host_freezer.c b/kernel/power/smolvm_host_freezer.c
+--- a/kernel/power/smolvm_host_freezer.c
++++ b/kernel/power/smolvm_host_freezer.c
+@@ -264,13 +264,15 @@
+ 	if (may_thaw) {
+ 		if (network_parked)
+ 			smolvm_open_packets();
+-		thaw_processes();
++		__thaw_processes(state != RELEASED);
+ 	}
+ out:
+ 	unlock_system_sleep(sleep_flags);
+ 	if (identity)
+ 		smolvm_identity_stop();
+ 	reply(dev, m, state, error);
++	if (state == RELEASED)
++		schedule();
+ }
+ 
+ static int run_freezer(void *data)
